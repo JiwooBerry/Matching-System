@@ -1,0 +1,96 @@
+name: C++ CI (Ubuntu + MySQL 8.0)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build & CTest (${{ matrix.build_type }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # 独立 VM 并行编译与验证 Debug 与 Release (-O3)，互不争抢同一个 MySQL 容器实例
+        build_type: [ Debug, Release ]
+
+    # 启动官方 MySQL 8.0 服务容器，并将容器 /var/run/mysqld 挂载至宿主机同路径，
+    # 使测试集中硬编码的 MysqlConnection("localhost", ...) 可直接通过原生 Unix Socket 连通
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root_ci_password
+          MYSQL_DATABASE: matching
+        ports:
+          - 3306:3306
+        volumes:
+          - /var/run/mysqld:/var/run/mysqld
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot_ci_password"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+
+    env:
+      MATCHING_DB_PASSWORD: ci_matching_pwd_123
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install C++17 Toolchain & MySQL Client Dev Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            libmysqlclient-dev \
+            mysql-client \
+            socat
+
+      - name: Initialize MySQL Schema & Unix Socket Permissions
+        run: |
+          # 确保非 root 的 runner 用户可遍历 /var/run/mysqld 访问容器暴露的 mysqld.sock；
+          # 若宿主机环境未透出 socket 文件，自动用 socat 兜底桥接至 127.0.0.1:3306
+          sudo mkdir -p /var/run/mysqld
+          sudo chmod 755 /var/run/mysqld
+          if [ -S /var/run/mysqld/mysqld.sock ]; then
+            sudo chmod 777 /var/run/mysqld/mysqld.sock
+          else
+            sudo socat UNIX-LISTEN:/var/run/mysqld/mysqld.sock,fork,reuseaddr,mode=777 TCP:127.0.0.1:3306 &
+            sleep 1
+          fi
+
+          # 创建测试账户（显式使用 mysql_native_password / 默认认证兼容 Unix Socket 与 TCP 回路）
+          mysql -h 127.0.0.1 -uroot -proot_ci_password <<SQL
+          CREATE DATABASE IF NOT EXISTS matching DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER IF NOT EXISTS 'matching'@'localhost' IDENTIFIED BY '${MATCHING_DB_PASSWORD}';
+          CREATE USER IF NOT EXISTS 'matching'@'127.0.0.1' IDENTIFIED BY '${MATCHING_DB_PASSWORD}';
+          CREATE USER IF NOT EXISTS 'matching'@'%' IDENTIFIED BY '${MATCHING_DB_PASSWORD}';
+          GRANT ALL PRIVILEGES ON matching.* TO 'matching'@'localhost';
+          GRANT ALL PRIVILEGES ON matching.* TO 'matching'@'127.0.0.1';
+          GRANT ALL PRIVILEGES ON matching.* TO 'matching'@'%';
+          FLUSH PRIVILEGES;
+          SQL
+
+          mysql -h 127.0.0.1 -uroot -proot_ci_password matching < db/schema.sql
+
+          # 预检确认 localhost (Unix Socket) 连通性与五张核心表 100% 就绪
+          mysql -h localhost -umatching -p"${MATCHING_DB_PASSWORD}" matching -e "SHOW TABLES;"
+
+      - name: Configure CMake (${{ matrix.build_type }})
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+
+      - name: Build All Targets & Test Suites
+        run: |
+          cmake --build build -j4
+
+      - name: Run All 26 CTest Suites
+        run: |
+          ctest --test-dir build --output-on-failure

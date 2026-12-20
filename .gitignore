@@ -1,0 +1,10 @@
+/build/
+/build-*/
+cmake-build-*/
+*.o
+*.a
+*.so
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
